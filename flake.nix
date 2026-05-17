@@ -14,58 +14,57 @@
     in
     {
       nixosModules = {
-        direnv-sandbox = import ./modules/nixos/direnv-sandbox.nix { inherit self; };
-        default = self.nixosModules.direnv-sandbox;
+        sandix = import ./modules/nixos/sandix.nix { inherit self; };
+        default = self.nixosModules.sandix;
       };
 
       homeManagerModules = {
-        direnv-sandbox = import ./modules/home-manager/direnv-sandbox.nix { inherit self; };
-        default = self.homeManagerModules.direnv-sandbox;
+        sandix = import ./modules/home-manager/sandix.nix { inherit self; };
+        default = self.homeManagerModules.sandix;
       };
 
       packages = forAllSystems (
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          wrapperBuilder = pkgs.writeShellScriptBin "sandix-wrapper-builder" ''
-            set -eu
-            export PATH=${pkgs.lib.makeBinPath [ pkgs.coreutils ]}
-            exec ${pkgs.runtimeShell} -eu -c "$BUILD_SCRIPT"
-          '';
         in
         rec {
           sandix-unwrapped = pkgs.buildGoModule {
             pname = "sandix";
-            version = "0.1.0";
+            version = "0.2.0";
             src = ./.;
             vendorHash = null;
+            # Static: the shim shebang points at this binary, and run-inside
+            # executes inside the sandbox where no host loader tricks may
+            # apply.
             env.CGO_ENABLED = 0;
             meta.mainProgram = "sandix";
           };
 
+          # The wrapper pins every executable sandix touches. Nothing is
+          # resolved via PATH at runtime. Only the commands that build or
+          # enter sandboxes need the pins; the rest pass through untouched.
           default = pkgs.writeShellScriptBin "sandix" ''
             set -eu
 
             self="$(${pkgs.coreutils}/bin/readlink -f "$0")"
             command="''${1-}"
-            if [ -z "$command" ]; then
-              exec ${pkgs.lib.getExe sandix-unwrapped}
-            fi
-            shift
-
-            exec ${pkgs.lib.getExe sandix-unwrapped} "$command" \
-              --bash ${pkgs.bash}/bin/bash \
-              --nix ${pkgs.lib.getExe pkgs.nix} \
-              --builder ${pkgs.lib.getExe wrapperBuilder} \
-              --direnv ${pkgs.lib.getExe pkgs.direnv} \
-              --landrun ${pkgs.lib.getExe pkgs.landrun} \
-              --sandix "$self" \
-              --shell ${pkgs.runtimeShell} \
-              "$@"
-          '';
-
-          direnv-sandbox = pkgs.writeShellScriptBin "direnv-sandbox" ''
-              exec ${pkgs.lib.getExe default} direnv-bash -- "$@"
+            case "$command" in
+              hook|export|shell)
+                shift
+                exec ${pkgs.lib.getExe sandix-unwrapped} "$command" \
+                  --bwrap ${pkgs.bubblewrap}/bin/bwrap \
+                  --nsenter ${pkgs.util-linux}/bin/nsenter \
+                  --pasta ${pkgs.passt}/bin/pasta \
+                  --direnv ${pkgs.direnv} \
+                  --bash ${pkgs.bashInteractive} \
+                  --nix ${pkgs.nix} \
+                  --coreutils ${pkgs.coreutils} \
+                  --sandix "$self" \
+                  "$@" ;;
+              *)
+                exec ${pkgs.lib.getExe sandix-unwrapped} "$@" ;;
+            esac
           '';
         }
       );
@@ -76,11 +75,10 @@
           pkgs = nixpkgs.legacyPackages.${system};
         in
         {
-          direnv-sandbox = import ./tests/direnv-sandbox.nix {
+          sandix = import ./tests/sandix.nix {
             inherit pkgs;
             sandix = self.packages.${system}.default;
-            direnv-sandbox = self.packages.${system}.direnv-sandbox;
-            direnv-sandbox-module = self.nixosModules.direnv-sandbox;
+            sandix-module = self.nixosModules.sandix;
           };
         }
       );
@@ -94,7 +92,10 @@
           default = pkgs.mkShell {
             packages = [
               pkgs.go
-              pkgs.landrun
+              pkgs.bubblewrap
+              pkgs.util-linux
+              pkgs.passt
+              pkgs.direnv
             ];
           };
         }
